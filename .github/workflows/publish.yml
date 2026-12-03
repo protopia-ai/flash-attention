@@ -1,6 +1,9 @@
-# Protopia fork: builds flash-attn wheels for the torch and CUDA versions stained-glass-training installs, and uploads
-# them to the tag's GitHub release. Upstream publishes no wheel for torch 2.15, and its sources need C++20 for torch
-# 2.15's headers (see setup.py). Nothing is published to PyPI.
+# Protopia fork: builds flash-attn wheels for every torch and CUDA pairing stained-glass-core's torch extras install, and
+# uploads them to a GitHub release. Upstream publishes no wheel for torch 2.13 to 2.15, and its sources need C++20 for
+# torch 2.15's headers (see setup.py). Nothing is published to PyPI.
+#
+# A `v*-protopia*` tag builds every wheel into that tag's release. Running the workflow by hand builds into an existing
+# release, and each job skips a wheel the release already has, so a rerun builds only what is missing or failed.
 
 name: Build wheels and deploy
 
@@ -8,6 +11,12 @@ on:
   push:
     tags:
       - v*-protopia*
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "The release tag to build wheels for, e.g. v2.8.3.post2-protopia.1"
+        required: true
+        type: string
 
 permissions:
   contents: write
@@ -15,6 +24,9 @@ permissions:
 defaults:
   run:
     shell: bash -x -e -u -o pipefail {0}
+
+env:
+  RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
 
 jobs:
   setup_release:
@@ -24,7 +36,9 @@ jobs:
       - name: Create Release
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh release create "${GITHUB_REF#refs/tags/}" --repo "$GITHUB_REPOSITORY" --title "${GITHUB_REF#refs/tags/}" --generate-notes
+        run: |
+          gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" > /dev/null \
+            || gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --title "$RELEASE_TAG" --generate-notes
 
   build_wheels:
     name: Build Wheel
@@ -38,10 +52,10 @@ jobs:
       matrix:
         # ubuntu-22.04 for an older glibc than 24.04, so the wheels install on more hosts.
         os: [ubuntu-22.04, ubuntu-22.04-arm]
-        python-version: ["3.12", "3.13"]
-        torch-version: ["2.15.0"]
-        # stained-glass-training's torch-2-15 extra uses cu132 and its torch-2-15-cu13-4 extra uses cu134.
-        cuda-version: ["13.2", "13.4"]
+        python-version: ["3.12", "3.13", "3.14"]
+        # One entry per stained-glass-core torch extra: torch-2-13-cu12-6, torch-2-13, torch-2-13-cu13-2, torch-2-14,
+        # torch-2-14-cu13-2, torch-2-15 and torch-2-15-cu13-4.
+        torch-cuda: ["2.13.0+cu126", "2.13.0+cu130", "2.13.0+cu132", "2.14.1+cu130", "2.14.1+cu132", "2.15.0+cu132", "2.15.0+cu134"]
 
     steps:
       - name: Checkout
@@ -49,62 +63,91 @@ jobs:
         with:
           submodules: recursive
 
+      - name: Set versions and the wheel name
+        env:
+          TORCH_CUDA: ${{ matrix.torch-cuda }}
+          PYTHON_VERSION: ${{ matrix.python-version }}
+        run: |
+          torch_version=${TORCH_CUDA%+*}
+          cuda_tag=${TORCH_CUDA#*+}
+          cuda_version="${cuda_tag:2:2}.${cuda_tag:4}"
+          version=$(sed -n 's/^__version__ = "\(.*\)"$/\1/p' flash_attn/__init__.py)
+          py=cp${PYTHON_VERSION/./}
+          local_version=${cuda_tag}torch${torch_version%.*}cxx11abiTRUE
+          {
+            echo "TORCH_VERSION=${torch_version}"
+            echo "CUDA_TAG=${cuda_tag}"
+            echo "CUDA_VERSION=${cuda_version}"
+            echo "CUDA_APT_VERSION=${cuda_version/./-}"
+            echo "LOCAL_VERSION=${local_version}"
+            echo "WHEEL_NAME=flash_attn-${version}+${local_version}-${py}-${py}-linux_$(uname -m).whl"
+          } >> "$GITHUB_ENV"
+
+      - name: Skip a wheel the release already has
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' | grep -qxF "$WHEEL_NAME"; then
+            echo "SKIP=true" >> "$GITHUB_ENV"
+          else
+            echo "SKIP=false" >> "$GITHUB_ENV"
+          fi
+
       - name: Set up Python
+        if: env.SKIP == 'false'
         uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
 
-      - name: Set CUDA and PyTorch versions
-        run: |
-          echo "MATRIX_CUDA_VERSION=$(echo ${{ matrix.cuda-version }} | tr -d .)" >> "$GITHUB_ENV"
-          echo "MATRIX_TORCH_VERSION=$(echo ${{ matrix.torch-version }} | awk -F . '{print $1 "." $2}')" >> "$GITHUB_ENV"
-          echo "CUDA_APT_VERSION=$(echo ${{ matrix.cuda-version }} | tr . -)" >> "$GITHUB_ENV"
-
       - name: Free up disk space
+        if: env.SKIP == 'false'
         run: |
           sudo rm -rf /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/lib/android
 
       - name: Set up swap space
+        if: env.SKIP == 'false'
         uses: pierotofy/set-swap-space@v1.0
         with:
           swap-size-gb: 16
 
-      # Jimver/cuda-toolkit has no CUDA 13.4, so both versions come from NVIDIA's apt repo.
-      - name: Install CUDA ${{ matrix.cuda-version }}
+      # Jimver/cuda-toolkit has no CUDA 13.4, so every version comes from NVIDIA's apt repo.
+      - name: Install CUDA
+        if: env.SKIP == 'false'
         run: |
           arch=$([ "$(uname -m)" = "aarch64" ] && echo sbsa || echo x86_64)
           wget -q "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/${arch}/cuda-keyring_1.1-1_all.deb"
           sudo dpkg -i cuda-keyring_1.1-1_all.deb
           sudo apt-get update -q
           sudo apt-get install -y -q "cuda-toolkit-${CUDA_APT_VERSION}"
-          echo "/usr/local/cuda-${{ matrix.cuda-version }}/bin" >> "$GITHUB_PATH"
-          echo "CUDA_HOME=/usr/local/cuda-${{ matrix.cuda-version }}" >> "$GITHUB_ENV"
+          echo "/usr/local/cuda-${CUDA_VERSION}/bin" >> "$GITHUB_PATH"
+          echo "CUDA_HOME=/usr/local/cuda-${CUDA_VERSION}" >> "$GITHUB_ENV"
 
-      - name: Install PyTorch ${{ matrix.torch-version }}+cu${{ env.MATRIX_CUDA_VERSION }}
+      - name: Install PyTorch
+        if: env.SKIP == 'false'
         run: |
           pip install --upgrade pip
-          pip install --no-cache-dir "torch==${{ matrix.torch-version }}" --index-url "https://download.pytorch.org/whl/cu${MATRIX_CUDA_VERSION}"
+          pip install --no-cache-dir "torch==${TORCH_VERSION}" --index-url "https://download.pytorch.org/whl/${CUDA_TAG}"
           nvcc --version
           python -c "import torch; print('PyTorch:', torch.__version__, 'CUDA:', torch.version.cuda)"
 
       - name: Build wheel
+        if: env.SKIP == 'false'
         run: |
           pip install setuptools==75.8.0 ninja packaging psutil wheel
           # Hopper (H100) and Blackwell (B200, GB200; B300 runs the sm_100 code), as stained-glass-training's image builds.
           # MAX_JOBS stays low: a 16 GB runner goes OOM with more nvcc processes.
           FLASH_ATTN_CUDA_ARCHS="90;100" MAX_JOBS=2 NVCC_THREADS=2 FLASH_ATTENTION_FORCE_BUILD=TRUE FLASH_ATTENTION_FORCE_CXX11_ABI=TRUE \
             python setup.py bdist_wheel --dist-dir=dist
-          local_version=cu${MATRIX_CUDA_VERSION}torch${MATRIX_TORCH_VERSION}cxx11abiTRUE
-          wheel_name=$(ls dist/*whl | xargs -n 1 basename | sed "s/-/+${local_version}-/2")
-          mv dist/*.whl "dist/${wheel_name}"
-          echo "wheel_name=${wheel_name}" >> "$GITHUB_ENV"
+          mv dist/*.whl "dist/${WHEEL_NAME}"
 
       - name: Check the wheel imports
+        if: env.SKIP == 'false'
         run: |
-          pip install --no-deps "dist/${wheel_name}"
+          pip install --no-deps "dist/${WHEEL_NAME}"
           cd /tmp && python -c "import flash_attn, flash_attn_2_cuda; print(flash_attn.__version__)"
 
       - name: Upload to the release
+        if: env.SKIP == 'false'
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh release upload "${GITHUB_REF#refs/tags/}" "dist/${wheel_name}" --repo "$GITHUB_REPOSITORY"
+        run: gh release upload "$RELEASE_TAG" "dist/${WHEEL_NAME}" --repo "$GITHUB_REPOSITORY"
