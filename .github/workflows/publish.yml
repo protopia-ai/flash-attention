@@ -144,13 +144,23 @@ jobs:
           mv dist/*.whl "dist/${WHEEL_NAME}"
           echo "EXPECTED_ARCHS=$(echo "$archs" | tr ';' '\n' | sed 's/^/sm_/' | sort | tr '\n' ' ')" >> "$GITHUB_ENV"
 
+      # Kept with the run, so a failure in a later step does not throw away hours of compiling.
+      - name: Save the wheel to the run
+        if: env.SKIP == 'false'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.WHEEL_NAME }}
+          path: dist/${{ env.WHEEL_NAME }}
+          if-no-files-found: error
+
       - name: Check the wheel imports
         if: env.SKIP == 'false'
         run: |
           pip install --no-deps "dist/${WHEEL_NAME}"
           cd /tmp && python -c "import flash_attn, flash_attn_2_cuda; print(flash_attn.__version__)"
           # Fail unless the extension carries exactly the architectures it was built for.
-          so=$(python -c "import flash_attn_2_cuda; print(flash_attn_2_cuda.__file__)")
+          # torch first: the extension links libc10.so, which only torch's import puts on the loader path.
+          so=$(python -c "import torch, flash_attn_2_cuda; print(flash_attn_2_cuda.__file__)")
           found=$(cuobjdump --list-elf "$so" | grep -o 'sm_[0-9]*' | sort -u | tr '\n' ' ')
           [ "$found" = "$EXPECTED_ARCHS" ] || { echo "expected ${EXPECTED_ARCHS}, found ${found}"; exit 1; }
 
