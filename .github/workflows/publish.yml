@@ -134,17 +134,25 @@ jobs:
         if: env.SKIP == 'false'
         run: |
           pip install setuptools==75.8.0 ninja packaging psutil wheel
-          # Hopper (H100) and Blackwell (B200, GB200; B300 runs the sm_100 code), as stained-glass-training's image builds.
+          # The architectures the prebuilt wheels these replace (mjun0812/flash-attention-prebuild-wheels) carry: Ampere
+          # (sm_80), Hopper (sm_90), datacenter Blackwell (sm_100; B300 runs this code) and consumer Blackwell (sm_120).
+          # CUDA 12.6 predates Blackwell, so its wheels carry sm_80 and sm_90 only.
+          archs=$([ "$CUDA_TAG" = "cu126" ] && echo "80;90" || echo "80;90;100;120")
           # MAX_JOBS stays low: a 16 GB runner goes OOM with more nvcc processes.
-          FLASH_ATTN_CUDA_ARCHS="90;100" MAX_JOBS=2 NVCC_THREADS=2 FLASH_ATTENTION_FORCE_BUILD=TRUE FLASH_ATTENTION_FORCE_CXX11_ABI=TRUE \
+          FLASH_ATTN_CUDA_ARCHS="$archs" MAX_JOBS=2 NVCC_THREADS=2 FLASH_ATTENTION_FORCE_BUILD=TRUE FLASH_ATTENTION_FORCE_CXX11_ABI=TRUE \
             python setup.py bdist_wheel --dist-dir=dist
           mv dist/*.whl "dist/${WHEEL_NAME}"
+          echo "EXPECTED_ARCHS=$(echo "$archs" | tr ';' '\n' | sed 's/^/sm_/' | sort | tr '\n' ' ')" >> "$GITHUB_ENV"
 
       - name: Check the wheel imports
         if: env.SKIP == 'false'
         run: |
           pip install --no-deps "dist/${WHEEL_NAME}"
           cd /tmp && python -c "import flash_attn, flash_attn_2_cuda; print(flash_attn.__version__)"
+          # Fail unless the extension carries exactly the architectures it was built for.
+          so=$(python -c "import flash_attn_2_cuda; print(flash_attn_2_cuda.__file__)")
+          found=$(cuobjdump --list-elf "$so" | grep -o 'sm_[0-9]*' | sort -u | tr '\n' ' ')
+          [ "$found" = "$EXPECTED_ARCHS" ] || { echo "expected ${EXPECTED_ARCHS}, found ${found}"; exit 1; }
 
       - name: Upload to the release
         if: env.SKIP == 'false'
