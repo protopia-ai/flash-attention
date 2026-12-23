@@ -1,6 +1,6 @@
 # Protopia fork: builds flash-attn wheels for every torch and CUDA pairing stained-glass-core's torch extras install, and
-# uploads them to a GitHub release. Upstream publishes no wheel for torch 2.13 to 2.15, and its sources need C++20 for
-# torch 2.15's headers (see setup.py). Nothing is published to PyPI.
+# uploads them to a GitHub release. Upstream publishes no wheel for torch 2.13 to 2.16, and its sources need C++20 for
+# torch 2.15+ headers (see setup.py). Nothing is published to PyPI.
 #
 # A `v*-protopia*` tag builds every wheel into that tag's release. Running the workflow by hand builds into an existing
 # release, and each job skips a wheel the release already has, so a rerun builds only what is missing or failed.
@@ -54,8 +54,18 @@ jobs:
         os: [ubuntu-22.04, ubuntu-22.04-arm]
         python-version: ["3.12", "3.13", "3.14"]
         # One entry per stained-glass-core torch extra: torch-2-13-cu12-6, torch-2-13, torch-2-13-cu13-2, torch-2-14,
-        # torch-2-14-cu13-2, torch-2-15 and torch-2-15-cu13-4.
-        torch-cuda: ["2.13.0+cu126", "2.13.0+cu130", "2.13.0+cu132", "2.14.1+cu130", "2.14.1+cu132", "2.15.0+cu132", "2.15.0+cu134"]
+        # torch-2-14-cu13-2, torch-2-15, torch-2-15-cu13-4, torch-2-16, torch-2-16-cu13-4 and torch-2-16-cu13-5.
+        torch-cuda:
+          - "2.13.0+cu126"
+          - "2.13.0+cu130"
+          - "2.13.0+cu132"
+          - "2.14.1+cu130"
+          - "2.14.1+cu132"
+          - "2.15.0+cu132"
+          - "2.15.0+cu134"
+          - "2.16.0+cu132"
+          - "2.16.0+cu134"
+          - "2.16.0+cu135"
 
     steps:
       - name: Checkout
@@ -110,7 +120,7 @@ jobs:
         with:
           swap-size-gb: 16
 
-      # Jimver/cuda-toolkit has no CUDA 13.4, so every version comes from NVIDIA's apt repo.
+      # Jimver/cuda-toolkit has no CUDA 13.4 or 13.5, so every version comes from NVIDIA's apt repo.
       - name: Install CUDA
         if: env.SKIP == 'false'
         run: |
